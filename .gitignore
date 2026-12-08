@@ -1,0 +1,9 @@
+gem5/
+third_party/
+workloads/bin/
+workloads/bin-native/
+results/*/*/
+results/smoke/
+results/demo/
+results/emb-probe/
+*.log

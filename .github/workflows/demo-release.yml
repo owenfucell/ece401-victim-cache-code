@@ -1,0 +1,75 @@
+# Victim Cache Live (demo/live): macOS apps for Apple Silicon and Intel, attached to a GitHub release.
+# Push a tag demo-vX.Y.Z to build and publish; "Run workflow" builds without publishing (artifacts only).
+# The apps are ad-hoc signed, not notarized (no Apple Developer ID): the first open needs the steps in the notes.
+name: demo-release
+
+on:
+  push:
+    tags: ["demo-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    name: macOS ${{ matrix.arch }}
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: AppleSilicon
+          - target: x86_64-apple-darwin
+            arch: Intel
+    defaults:
+      run:
+        working-directory: demo/live
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --locked --version 0.11.8
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Package the app
+        run: cargo packager --release --target ${{ matrix.target }} --formats app --out-dir dist
+      - name: Ad-hoc sign and zip
+        run: |
+          APP=$(ls -d dist/*.app | head -1)
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict "$APP"
+          ditto -c -k --keepParent "$APP" "dist/Victim-Cache-Live-macOS-${{ matrix.arch }}.zip"
+      - name: Disk image
+        continue-on-error: true
+        run: |
+          APP=$(ls -d dist/*.app | head -1)
+          mkdir -p dmgroot && cp -R "$APP" dmgroot/ && ln -s /Applications dmgroot/Applications
+          hdiutil create -volname "Victim Cache Live" -srcfolder dmgroot -ov -format UDZO "dist/Victim-Cache-Live-macOS-${{ matrix.arch }}.dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: victim-cache-live-${{ matrix.arch }}
+          path: |
+            demo/live/dist/*.zip
+            demo/live/dist/*.dmg
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/demo-v')
+    needs: macos
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la out
+          gh release create "${GITHUB_REF_NAME}" out/* --title "Victim Cache Live ${GITHUB_REF_NAME#demo-}" --notes-file demo/live/RELEASE_NOTES.md

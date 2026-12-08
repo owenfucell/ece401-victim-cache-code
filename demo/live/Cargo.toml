@@ -1,0 +1,32 @@
+[package]
+name = "victim-cache-live"
+version = "0.1.0"
+edition = "2021"
+description = "Victim Cache Live: a direct-mapped cache with a small fully-associative victim cache, animated access by access (CPUI)"
+publish = false
+
+[dependencies]
+cpui = "0.1.2"
+png = "0.17"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+
+# cargo-packager: Victim Cache Live.app on macOS (built by .github/workflows/demo-release.yml)
+[package.metadata.packager]
+product-name = "Victim Cache Live"
+identifier = "edu.lehigh.ece401.victimcachelive"
+description = "A direct-mapped cache with a small fully-associative victim cache, animated access by access."
+long-description = """
+A 4 KiB direct-mapped cache backed by a small fully-associative LRU victim cache (Jouppi, ISCA 1990), animated one
+access at a time, next to a plain direct-mapped cache and a fully-associative cache fed the same accesses."""
+authors = ["ECE 401 project group, Lehigh University"]
+category = "Education"
+icons = ["icons/128x128.png", "icons/256x256.png", "icons/512x512.png", "icons/512x512@2x.png"]
+before-packaging-command = ""
+
+[package.metadata.packager.macos]
+minimum-system-version = "13.0"

@@ -1,0 +1,506 @@
+From fa924812b300b359b78676e67eaa73275390140f Mon Sep 17 00:00:00 2001
+From: ECE 401 project group
+Date: Fri, 20 Nov 2026 15:39:04 -0500
+Subject: [PATCH] mem-cache: add VictimTags (direct-mapped + small
+ fully-associative victim cache)
+
+Direct-mapped tag array backed by an N-entry fully-associative LRU victim
+cache (Jouppi, ISCA 1990). Lines evicted from the direct-mapped array move
+into the victim cache; a victim-cache hit swaps the two lines and costs
+swap_latency extra cycles. Both arrays hold CacheBlk pointers, so swaps
+move no data and BaseCache coherence/write-back logic is reused unchanged.
+vc_entries=0 behaves as a plain direct-mapped cache.
+---
+ src/mem/cache/tags/SConscript     |   4 +
+ src/mem/cache/tags/Tags.py        |  19 ++
+ src/mem/cache/tags/victim_tags.cc | 292 ++++++++++++++++++++++++++++++
+ src/mem/cache/tags/victim_tags.hh | 129 +++++++++++++
+ 4 files changed, 444 insertions(+)
+ create mode 100644 src/mem/cache/tags/victim_tags.cc
+ create mode 100644 src/mem/cache/tags/victim_tags.hh
+
+diff --git a/src/mem/cache/tags/SConscript b/src/mem/cache/tags/SConscript
+index 046ff99073..523eefbd56 100644
+--- a/src/mem/cache/tags/SConscript
++++ b/src/mem/cache/tags/SConscript
+@@ -36,6 +36,7 @@ SimObject(
+         "SectorTags",
+         "CompressedTags",
+         "FALRU",
++        "VictimTags",
+         "TaggedIndexingPolicy",
+         "TaggedSetAssociative",
+     ],
+@@ -49,6 +50,9 @@ Source("fa_lru.cc")
+ Source("sector_blk.cc")
+ Source("sector_tags.cc")
+ Source("super_blk.cc")
++Source("victim_tags.cc")
++
++DebugFlag("VictimTags", "Victim cache (VictimTags) swaps and insertions")
+ 
+ GTest("dueling.test", "dueling.test.cc", "dueling.cc")
+ GTest("sector_blk.test", "sector_blk.test.cc", "sector_blk.cc",
+diff --git a/src/mem/cache/tags/Tags.py b/src/mem/cache/tags/Tags.py
+index c3b95eee9f..0ec7ff2527 100644
+--- a/src/mem/cache/tags/Tags.py
++++ b/src/mem/cache/tags/Tags.py
+@@ -173,3 +173,22 @@ class FALRU(BaseTags):
+ 
+     # This tag uses its own embedded indexing
+     indexing_policy = NULL
++
++
++class VictimTags(BaseTags):
++    """Direct-mapped array + small fully-associative LRU victim cache
++    (Jouppi, ISCA 1990). See victim_tags.hh."""
++
++    type = "VictimTags"
++    cxx_header = "mem/cache/tags/victim_tags.hh"
++    cxx_class = "gem5::VictimTags"
++
++    # Taken from the parent cache only to reject non-direct-mapped configs.
++    assoc = Param.Int(Parent.assoc, "associativity (must be 1)")
++    vc_entries = Param.Unsigned(4, "Number of victim-cache entries (0 = none)")
++    swap_latency = Param.Cycles(
++        1, "Extra cycles for a hit served from the victim cache"
++    )
++    check_invariants = Param.Bool(
++        False, "Check internal invariants after every update (slow)"
++    )
+diff --git a/src/mem/cache/tags/victim_tags.cc b/src/mem/cache/tags/victim_tags.cc
+new file mode 100644
+index 0000000000..90631b98e2
+--- /dev/null
++++ b/src/mem/cache/tags/victim_tags.cc
+@@ -0,0 +1,292 @@
++/*
++ * ECE 401 project: victim caching (N. P. Jouppi, ISCA 1990).
++ * See victim_tags.hh for the organization and the design rationale.
++ */
++
++#include "mem/cache/tags/victim_tags.hh"
++
++#include <cassert>
++#include <unordered_set>
++
++#include "base/intmath.hh"
++#include "base/logging.hh"
++#include "base/trace.hh"
++#include "debug/VictimTags.hh"
++
++namespace gem5
++{
++
++VictimTags::VictimTags(const Params &p)
++    : BaseTags(p),
++      numSets(p.size / p.block_size),
++      vcEntries(p.vc_entries),
++      swapLatency(p.swap_latency),
++      setShift(floorLog2(p.block_size)),
++      checkInvariantsEnabled(p.check_invariants),
++      blkStorage(numSets + vcEntries),
++      vcData(new uint8_t[std::max(1u, vcEntries) * p.block_size]),
++      dm(numSets, nullptr),
++      vc(vcEntries, nullptr),
++      vcStamp(vcEntries, 0),
++      victimStats(this)
++{
++    fatal_if(!isPowerOf2(blkSize) || blkSize < 4,
++             "VictimTags: block size %d must be a power of two >= 4", blkSize);
++    fatal_if(!isPowerOf2(numSets),
++             "VictimTags: number of sets %d must be a power of two", numSets);
++    fatal_if(p.assoc != 1,
++             "VictimTags models a direct-mapped cache; set assoc=1 (got %d)",
++             p.assoc);
++    fatal_if(partitionManager,
++             "VictimTags does not support cache partitioning policies");
++}
++
++void
++VictimTags::tagsInit()
++{
++    // Tags are full block addresses, independent of the array a line is in.
++    const auto tag_of = [this](Addr addr) { return blkAlign(addr); };
++
++    for (unsigned s = 0; s < numSets; s++) {
++        CacheBlk *blk = &blkStorage[s];
++        blk->data = &dataBlks[blkSize * s];
++        blk->registerTagExtractor(tag_of);
++        blk->setPosition(s, 0);
++        dm[s] = blk;
++    }
++    for (unsigned i = 0; i < vcEntries; i++) {
++        CacheBlk *blk = &blkStorage[numSets + i];
++        blk->data = &vcData[blkSize * i];
++        blk->registerTagExtractor(tag_of);
++        blk->setPosition(numSets, i);
++        vc[i] = blk;
++    }
++}
++
++int
++VictimTags::vcSlotOf(const CacheBlk *blk) const
++{
++    for (unsigned i = 0; i < vcEntries; i++) {
++        if (vc[i] == blk)
++            return i;
++    }
++    return -1;
++}
++
++unsigned
++VictimTags::vcVictimSlot() const
++{
++    assert(vcEntries > 0);
++    unsigned victim = 0;
++    for (unsigned i = 0; i < vcEntries; i++) {
++        if (!vc[i]->isValid())
++            return i;
++        if (vcStamp[i] < vcStamp[victim])
++            victim = i;
++    }
++    return victim;
++}
++
++CacheBlk *
++VictimTags::findBlock(const CacheBlk::KeyType &key) const
++{
++    CacheBlk *blk = dm[setOf(key.address)];
++    if (blk->match(key))
++        return blk;
++    for (CacheBlk *v : vc) {
++        if (v->match(key))
++            return v;
++    }
++    return nullptr;
++}
++
++ReplaceableEntry *
++VictimTags::findBlockBySetAndWay(int set, int way) const
++{
++    // Sets [0, numSets) are the DM array (way 0); "set" numSets is the VC.
++    if (set >= 0 && (unsigned)set < numSets && way == 0)
++        return dm[set];
++    if ((unsigned)set == numSets && way >= 0 && (unsigned)way < vcEntries)
++        return vc[way];
++    panic("VictimTags: no entry at set %d way %d", set, way);
++}
++
++CacheBlk *
++VictimTags::accessBlock(const PacketPtr pkt, Cycles &lat)
++{
++    const CacheBlk::KeyType key{pkt->getAddr(), pkt->isSecure()};
++    const unsigned set = setOf(key.address);
++
++    // The DM tag and all VC tags are compared in parallel.
++    stats.tagAccesses += 1 + vcEntries;
++    lat = lookupLatency;
++
++    CacheBlk *blk = dm[set];
++    if (blk->match(key)) {
++        stats.dataAccesses += 1;
++        blk->increaseRefCount();
++        return blk;
++    }
++
++    for (unsigned i = 0; i < vcEntries; i++) {
++        if (!vc[i]->match(key))
++            continue;
++
++        // VC hit: swap the VC line with the DM occupant of its set.
++        CacheBlk *hit = vc[i];
++        CacheBlk *old = dm[set];
++        DPRINTF(VictimTags, "VC hit %#x slot %d, swap with DM set %d (%s)\n",
++                key.address, i, set,
++                old->isValid() ? csprintf("%#x", old->getTag()) : "invalid");
++        dm[set] = hit;
++        vc[i] = old;
++        hit->setPosition(set, 0);
++        old->setPosition(numSets, i);
++        // The line just displaced from the DM array is the most recent
++        // victim. An invalid slot is the preferred victim regardless.
++        touchVC(i);
++
++        ++victimStats.hits;
++        stats.dataAccesses += 2;     // read the VC line, write the DM line
++        hit->increaseRefCount();
++        lat = lookupLatency + swapLatency;
++        if (checkInvariantsEnabled)
++            checkInvariants();
++        return hit;
++    }
++
++    return nullptr;
++}
++
++CacheBlk *
++VictimTags::findVictim(const CacheBlk::KeyType &key, const std::size_t size,
++                       std::vector<CacheBlk *> &evict_blks,
++                       const uint64_t partition_id)
++{
++    // NOTE: must not modify any state. BaseCache may abandon the allocation
++    // after this call (e.g. when the victim has an outstanding MSHR), so the
++    // DM -> VC move is done in insertBlock().
++    CacheBlk *occupant = dm[setOf(key.address)];
++    CacheBlk *victim;
++    if (!occupant->isValid() || vcEntries == 0) {
++        // Free DM slot, or no VC: the DM occupant is what gets replaced.
++        victim = occupant;
++    } else {
++        // The DM occupant will move into the VC, so the line that leaves
++        // the cache is the VC's replacement victim.
++        victim = vc[vcVictimSlot()];
++    }
++    evict_blks.push_back(victim);
++    return victim;
++}
++
++void
++VictimTags::insertBlock(const PacketPtr pkt, CacheBlk *blk)
++{
++    const unsigned set = setOf(pkt->getAddr());
++
++    if (blk != dm[set]) {
++        // blk is a VC slot freed by findVictim()/eviction. Move the current
++        // DM occupant into that slot and put the new line in the DM slot.
++        const int slot = vcSlotOf(blk);
++        panic_if(slot < 0, "VictimTags: insert target is neither the DM "
++                 "slot nor a VC slot");
++        CacheBlk *old = dm[set];
++        if (old->isValid()) {
++            ++victimStats.insertions;
++            DPRINTF(VictimTags, "DM set %d victim %#x -> VC slot %d\n", set,
++                    old->getTag(), slot);
++        }
++        vc[slot] = old;
++        dm[set] = blk;
++        old->setPosition(numSets, slot);
++        blk->setPosition(set, 0);
++        touchVC(slot);
++    }
++
++    BaseTags::insertBlock(pkt, blk);
++    stats.tagsInUse++;
++
++    if (checkInvariantsEnabled)
++        checkInvariants();
++}
++
++void
++VictimTags::invalidate(CacheBlk *blk)
++{
++    BaseTags::invalidate(blk);
++    stats.tagsInUse--;
++    // An invalid VC slot is chosen before any valid one by vcVictimSlot(),
++    // so no LRU update is needed here.
++}
++
++void
++VictimTags::moveBlock(CacheBlk *src_blk, CacheBlk *dest_blk)
++{
++    // Only used by compressed caches.
++    panic("VictimTags does not support moving blocks (compression)");
++}
++
++bool
++VictimTags::anyBlk(std::function<bool(CacheBlk &)> visitor)
++{
++    for (CacheBlk *blk : dm) {
++        if (visitor(*blk))
++            return true;
++    }
++    for (CacheBlk *blk : vc) {
++        if (visitor(*blk))
++            return true;
++    }
++    return false;
++}
++
++void
++VictimTags::checkInvariants() const
++{
++    // 1. dm and vc together are a permutation of the owned blocks.
++    std::unordered_set<const CacheBlk *> seen;
++    for (const CacheBlk *blk : dm)
++        panic_if(!seen.insert(blk).second, "VictimTags: block in DM twice");
++    for (const CacheBlk *blk : vc)
++        panic_if(!seen.insert(blk).second, "VictimTags: block listed twice");
++    panic_if(seen.size() != blkStorage.size(), "VictimTags: lost a block");
++
++    // 2. DM lines sit in the set their address maps to.
++    for (unsigned s = 0; s < numSets; s++) {
++        const CacheBlk *blk = dm[s];
++        panic_if(blk->isValid() && setOf(blk->getTag()) != s,
++                 "VictimTags: line %#x in wrong DM set %d", blk->getTag(), s);
++    }
++
++    // 3. No line is present twice (DM vs VC, or twice in the VC).
++    for (unsigned i = 0; i < vcEntries; i++) {
++        const CacheBlk *v = vc[i];
++        if (!v->isValid())
++            continue;
++        const CacheBlk *d = dm[setOf(v->getTag())];
++        panic_if(d->isValid() && d->getTag() == v->getTag() &&
++                 d->isSecure() == v->isSecure(),
++                 "VictimTags: line %#x in both DM and VC", v->getTag());
++        for (unsigned j = i + 1; j < vcEntries; j++) {
++            const CacheBlk *w = vc[j];
++            panic_if(w->isValid() && w->getTag() == v->getTag() &&
++                     w->isSecure() == v->isSecure(),
++                     "VictimTags: line %#x twice in VC", v->getTag());
++        }
++    }
++}
++
++VictimTags::VictimStats::VictimStats(statistics::Group *parent)
++    : statistics::Group(parent, "victim"),
++      ADD_STAT(hits, statistics::units::Count::get(),
++               "Accesses that missed the direct-mapped array but hit the "
++               "victim cache (served by a swap)"),
++      ADD_STAT(insertions, statistics::units::Count::get(),
++               "Valid lines moved from the direct-mapped array into the "
++               "victim cache when a new line is filled (swaps on victim-cache "
++               "hits are counted in 'hits')")
++{
++}
++
++} // namespace gem5
+diff --git a/src/mem/cache/tags/victim_tags.hh b/src/mem/cache/tags/victim_tags.hh
+new file mode 100644
+index 0000000000..1dd387fb44
+--- /dev/null
++++ b/src/mem/cache/tags/victim_tags.hh
+@@ -0,0 +1,129 @@
++/*
++ * ECE 401 project: victim caching (N. P. Jouppi, ISCA 1990).
++ *
++ * VictimTags = a direct-mapped tag/data array plus a small fully-associative
++ * LRU "victim cache" (VC) behind it, both owned by the same gem5 cache.
++ *
++ *  - A line evicted from the direct-mapped (DM) array is not thrown away but
++ *    moved into the VC; only the LRU line of the VC actually leaves the cache.
++ *  - An access that misses the DM array but hits the VC swaps the two lines
++ *    (the VC line moves into its DM slot, the DM occupant into the VC slot)
++ *    and costs `swap_latency` extra cycles.
++ *  - A line is never present in both arrays.
++ *
++ * Implementation notes:
++ *  - Both arrays hold *pointers* to CacheBlk objects. A swap exchanges
++ *    pointers, so a line keeps living in the same CacheBlk object (its data,
++ *    coherence bits and readiness time travel with it).
++ *  - Because VC lines are still lines of *this* cache, BaseCache's coherence,
++ *    snoop, MSHR and write-back logic apply to them unchanged; findBlock()
++ *    simply searches both arrays.
++ *  - Tags are full block addresses (as in FALRU), so a line's tag does not
++ *    depend on which array it currently sits in.
++ *  - With vc_entries = 0 this behaves exactly like a direct-mapped cache.
++ */
++
++#ifndef __MEM_CACHE_TAGS_VICTIM_TAGS_HH__
++#define __MEM_CACHE_TAGS_VICTIM_TAGS_HH__
++
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <vector>
++
++#include "base/statistics.hh"
++#include "base/types.hh"
++#include "mem/cache/cache_blk.hh"
++#include "mem/cache/tags/base.hh"
++#include "mem/packet.hh"
++#include "params/VictimTags.hh"
++
++namespace gem5
++{
++
++class VictimTags : public BaseTags
++{
++  protected:
++    /** Number of direct-mapped entries (= sets). */
++    const unsigned numSets;
++    /** Number of fully-associative victim-cache entries. */
++    const unsigned vcEntries;
++    /** Extra cycles for a hit that is served from the victim cache. */
++    const Cycles swapLatency;
++    /** log2(block size). */
++    const unsigned setShift;
++    /** Run checkInvariants() after every state change (slow; for tests). */
++    const bool checkInvariantsEnabled;
++
++    /** Owning storage: numSets DM blocks followed by vcEntries VC blocks. */
++    std::vector<CacheBlk> blkStorage;
++    /** Data storage for the VC blocks (DM data lives in BaseTags::dataBlks). */
++    std::unique_ptr<uint8_t[]> vcData;
++
++    /** dm[s]: the block currently occupying direct-mapped set s. */
++    std::vector<CacheBlk *> dm;
++    /** vc[i]: the block currently occupying victim-cache slot i. */
++    std::vector<CacheBlk *> vc;
++    /** LRU stamps of the VC slots (larger = more recently used). */
++    std::vector<uint64_t> vcStamp;
++    uint64_t stampCounter = 0;
++
++    struct VictimStats : public statistics::Group
++    {
++        VictimStats(statistics::Group *parent);
++
++        /** Accesses that missed the DM array but hit the victim cache. */
++        statistics::Scalar hits;
++        /** Valid lines moved from the DM array into the VC on a fill. */
++        statistics::Scalar insertions;
++    } victimStats;
++
++    unsigned setOf(Addr addr) const
++    {
++        return (addr >> setShift) & (numSets - 1);
++    }
++
++    /** Index of the VC slot holding blk, or -1 if blk is not in the VC. */
++    int vcSlotOf(const CacheBlk *blk) const;
++
++    /** Slot to replace in the VC: an invalid one if any, else true LRU. */
++    unsigned vcVictimSlot() const;
++
++    /** Mark a VC slot as most recently used. */
++    void touchVC(unsigned slot) { vcStamp[slot] = ++stampCounter; }
++
++    /** Debug-only consistency check (see victim_tags.cc). */
++    void checkInvariants() const;
++
++  public:
++    PARAMS(VictimTags);
++    VictimTags(const Params &p);
++
++    void tagsInit() override;
++
++    CacheBlk *findBlock(const CacheBlk::KeyType &key) const override;
++    ReplaceableEntry *findBlockBySetAndWay(int set, int way) const override;
++
++    CacheBlk *accessBlock(const PacketPtr pkt, Cycles &lat) override;
++
++    CacheBlk *findVictim(const CacheBlk::KeyType &key,
++                         const std::size_t size,
++                         std::vector<CacheBlk *> &evict_blks,
++                         const uint64_t partition_id = 0) override;
++
++    void insertBlock(const PacketPtr pkt, CacheBlk *blk) override;
++    void invalidate(CacheBlk *blk) override;
++    void moveBlock(CacheBlk *src_blk, CacheBlk *dest_blk) override;
++
++    Addr extractTag(const Addr addr) const override { return blkAlign(addr); }
++    Addr regenerateBlkAddr(const CacheBlk *blk) const override
++    {
++        return blk->getTag();
++    }
++
++    bool anyBlk(std::function<bool(CacheBlk &)> visitor) override;
++};
++
++} // namespace gem5
++
++#endif // __MEM_CACHE_TAGS_VICTIM_TAGS_HH__
+-- 
+2.52.0
+
